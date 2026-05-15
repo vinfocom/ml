@@ -80,6 +80,7 @@ def create_app(config_name='default'):
     app.register_blueprint(report_bp, url_prefix='/api/report')
     app.register_blueprint(lte_prediction_bp, url_prefix="/api/lte-prediction")
     app.register_blueprint(lte_prediction_op, url_prefix="/api/lte-prediction-optimised")
+    app.register_blueprint(lte_prediction_op, url_prefix="/api/lte-prediction-optimized", name="lte_prediction_optimized_alias")
     app.register_blueprint(rf_optimization_bp, url_prefix="/api/lte-tilt-recommandation")
     # ---------------- ROOT ----------------
     @app.route('/', methods=['GET'])
@@ -145,7 +146,10 @@ app_env = os.getenv('FLASK_ENV', 'default')
 app = create_app(app_env)
 
 if __name__ == '__main__':
-    port = int(os.getenv('PORT', 8080))
+    try:
+        port = int(str(os.getenv('PORT', 8080)).strip())
+    except (TypeError, ValueError):
+        port = 8080
 
     app.run(
         host=os.getenv('HOST', '0.0.0.0'),

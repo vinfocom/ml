@@ -1,12 +1,14 @@
 import os
 
 import pandas as pd
+import requests
 from sqlalchemy import create_engine
 from dotenv import load_dotenv
 from shapely.geometry import Point
 from shapely.ops import transform
 from shapely.wkt import loads as load_wkt
 
+from config import Config
 from .geo_correction_pipeline import (
     apply_full_display_correction,
     align_building_geometries_to_project,
@@ -18,7 +20,10 @@ from .geo_correction_pipeline import (
 from .Sector_wise_prediction_code_copy import run_prediction_from_api
 
 
-load_dotenv()
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_ML_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))
+_DOTENV_PATH = os.path.join(_ML_DIR, ".env")
+load_dotenv(dotenv_path=_DOTENV_PATH)
 
 engine = {
     "india": create_engine(
@@ -30,6 +35,75 @@ engine = {
         pool_size=10, max_overflow=20, pool_recycle=300, pool_pre_ping=True
     ) if os.getenv("DATABASE_URL_Taiwan") else None
 }
+
+_CONFIG_ENGINE = None
+try:
+    _CONFIG_ENGINE = create_engine(
+        Config.SQLALCHEMY_DATABASE_URI,
+        pool_size=10, max_overflow=20, pool_recycle=300, pool_pre_ping=True
+    )
+except Exception:
+    _CONFIG_ENGINE = None
+
+
+def _backend_is_reachable(timeout_sec: float = 1.5) -> bool:
+    base_url = (
+        os.getenv("SIGNAL_TRACKERS_API_URL")
+        or os.getenv("CSHARP_API_BASE_URL")
+        or os.getenv("ELECTRON_CSHARP_API_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not base_url:
+        return False
+
+    for path in ("/health", "/api/health"):
+        try:
+            resp = requests.get(f"{base_url}{path}", timeout=timeout_sec)
+            if 200 <= resp.status_code < 500:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _get_engine_or_raise(region: str = "india"):
+    normalized_region = str(region or "india").lower()
+    db_access_mode = str(os.getenv("DB_ACCESS_MODE", "database")).strip().lower()
+
+    # 1) In backend mode, prefer the app-configured SQLAlchemy engine when the C# backend is reachable.
+    if db_access_mode == "backend" and _backend_is_reachable():
+        try:
+            from extensions import db  # lazy import to avoid circular startup issues
+
+            if getattr(db, "engine", None) is not None:
+                return db.engine
+        except Exception:
+            pass
+
+    # 2) Fallback to region-specific DATABASE_URL engines.
+    current_engine = engine.get(normalized_region) or engine.get("india")
+
+    # 3) Fallback to config DB URI (includes sqlite fallback from config.py).
+    if current_engine is None and _CONFIG_ENGINE is not None:
+        current_engine = _CONFIG_ENGINE
+
+    # 4) Final fallback: app-configured SQLAlchemy engine even if backend ping failed.
+    if current_engine is None:
+        try:
+            from extensions import db  # lazy import to avoid circular startup issues
+
+            if getattr(db, "engine", None) is not None:
+                current_engine = db.engine
+        except Exception:
+            current_engine = None
+
+    if current_engine is None:
+        raise RuntimeError(
+            f"Database engine is not configured for region '{normalized_region}'. "
+            "Set DATABASE_URL (and optionally DATABASE_URL_Taiwan). "
+            "If DB_ACCESS_MODE=backend, ensure C# backend is reachable."
+        )
+    return current_engine
 
 
 def _safe_nunique(df, col):
@@ -218,7 +292,7 @@ def _resolve_operator(df):
 
 
 def fetch_site_data(project_id, region="india"):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = f"""
     SELECT *
     FROM site_prediction
@@ -324,7 +398,7 @@ def fetch_drive_data(session_ids, operator, project_id, region="india"):
             f"[LTE][DRIVE_FETCH_CACHE] refreshing_cache_missing_columns={missing_cache_cols}"
         )
 
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
 
     main_query = f"""
     SELECT lat, lon, rsrp, rsrq, sinr, cell_id, nodeb_id, pci, earfcn
@@ -400,7 +474,7 @@ def fetch_drive_data(session_ids, operator, project_id, region="india"):
 
 
 def fetch_building_data(project_id, region="india"):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = f"""
     SELECT
         id,
@@ -445,7 +519,7 @@ def run_rf_prediction_fast(site_df, drive_df, building_df, params):
     site_path = f"{temp_dir}/site.csv"
     building_path = f"{temp_dir}/building.csv"
 
-    current_engine = engine.get(params.get("region", "india").lower(), engine["india"])
+    current_engine = _get_engine_or_raise(params.get("region", "india"))
     polygons = _load_project_polygons(params["project_id"], current_engine)
     site_export_df = prepare_site_df_for_source_rf_export(site_df)
     building_export_df = building_df.copy()
@@ -531,7 +605,7 @@ def run_ml_fast(pred_df, drive_df, site_df=None, building_df=None, params=None):
     if site_df is None or building_df is None or params is None:
         raise ValueError("Geo/display correction requires site_df, building_df, and params")
 
-    current_engine = engine.get(params.get("region", "india").lower(), engine["india"])
+    current_engine = _get_engine_or_raise(params.get("region", "india"))
     polygons = _load_project_polygons(params["project_id"], current_engine)
     final_df, summary = apply_full_display_correction(
         pred_df,

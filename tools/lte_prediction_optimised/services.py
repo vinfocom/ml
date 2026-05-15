@@ -54,7 +54,14 @@ engine = {
 
 
 def _resolve_engine(region="india"):
-    return engine.get(str(region).lower(), engine["india"])
+    normalized_region = str(region or "india").lower()
+    current_engine = engine.get(normalized_region) or engine.get("india")
+    if current_engine is None:
+        raise RuntimeError(
+            f"Database engine is not configured for region '{normalized_region}'. "
+            "Set DATABASE_URL (and optionally DATABASE_URL_Taiwan)."
+        )
+    return current_engine
 
 
 def _latest_baseline_job_id(project_id, region="india"):
@@ -190,51 +197,70 @@ class LTEPredictionService_optimised:
 
             self._update(job_id, "running", f"Loading optimized sites for {operator}")
             opt_sites = fetch_optimized_sites(project_id, operator, region=region)
+            use_baseline_fallback = False
+            fallback_reason = ""
+            optimized_df = pd.DataFrame()
+
             if opt_sites.empty:
-                raise ValueError(
-                    f"No rows found in site_prediction_optimized for project_id={project_id} operator={operator}"
-                )
-            _df_summary("OPTIMIZED_SITE_DF", opt_sites)
+                use_baseline_fallback = True
+                fallback_reason = "no_optimized_rows"
+            else:
+                _df_summary("OPTIMIZED_SITE_DF", opt_sites)
+                self._update(job_id, "running", "Calculating local K1/K2 from optimized DB changes")
+                try:
+                    affected_cells, _, changed_rows = _compute_affected_cells(
+                        opt_sites,
+                        float(cfg.get("impact_radius_m", cfg.get("radius", 500)) or cfg.get("radius", 500) or 500),
+                        int(cfg.get("neighbor_site_count", 2) or 2),
+                    )
+                except ValueError as change_error:
+                    if "No effective optimized site change detected" in str(change_error):
+                        use_baseline_fallback = True
+                        fallback_reason = "no_effective_change"
+                    else:
+                        raise
 
-            self._update(job_id, "running", "Calculating local K1/K2 from optimized DB changes")
-            affected_cells, _, changed_rows = _compute_affected_cells(
-                opt_sites,
-                float(cfg.get("impact_radius_m", cfg.get("radius", 500)) or cfg.get("radius", 500) or 500),
-                int(cfg.get("neighbor_site_count", 2) or 2),
-            )
-            calibration_cells = sorted(changed_rows["Node_Cell_ID"].astype(str).unique().tolist())
-            print(
-                f"[LTE_OPT][K1K2_LOCAL_SCOPE] changed_cells={len(calibration_cells)} "
-                f"affected_cells={len(affected_cells)} calibration_cells={calibration_cells}"
-            )
-            k1k2_map = compute_k1k2_for_cells(baseline_df, opt_sites, calibration_cells)
-            if not k1k2_map:
-                raise ValueError("No calibrated cells found from DB-driven optimized site changes")
+                if not use_baseline_fallback:
+                    calibration_cells = sorted(changed_rows["Node_Cell_ID"].astype(str).unique().tolist())
+                    print(
+                        f"[LTE_OPT][K1K2_LOCAL_SCOPE] changed_cells={len(calibration_cells)} "
+                        f"affected_cells={len(affected_cells)} calibration_cells={calibration_cells}"
+                    )
+                    k1k2_map = compute_k1k2_for_cells(baseline_df, opt_sites, calibration_cells)
+                    if not k1k2_map:
+                        use_baseline_fallback = True
+                        fallback_reason = "no_calibrated_cells"
+                    else:
+                        params = {
+                            "radius": cfg.get("radius", 500),
+                            "grid_resolution": cfg.get("grid_resolution", 10),
+                            "n_workers": cfg.get("n_workers"),
+                            "antenna_gain": 18,
+                            "cable_loss": 2,
+                            "ue_height": 1.5,
+                            "frequency_mhz": 1800,
+                            "bandwidth_mhz": 10,
+                            "project_id": project_id,
+                            "region": region,
+                            "baseline_job_id": baseline_job_id,
+                            "impact_radius_m": cfg.get("impact_radius_m", cfg.get("radius", 500) or 500),
+                            "neighbor_site_count": cfg.get("neighbor_site_count", 2) or 2,
+                            "max_interference_sites": cfg.get("max_interference_sites", 10) or 10,
+                        }
 
-            params = {
-                "radius": cfg.get("radius", 500),
-                "grid_resolution": cfg.get("grid_resolution", 10),
-                "n_workers": cfg.get("n_workers"),
-                "antenna_gain": 18,
-                "cable_loss": 2,
-                "ue_height": 1.5,
-                "frequency_mhz": 1800,
-                "bandwidth_mhz": 10,
-                "project_id": project_id,
-                "region": region,
-                "baseline_job_id": baseline_job_id,
-                "impact_radius_m": cfg.get("impact_radius_m", cfg.get("radius", 500) or 500),
-                "neighbor_site_count": cfg.get("neighbor_site_count", 2) or 2,
-                "max_interference_sites": cfg.get("max_interference_sites", 10) or 10,
-            }
+                        self._update(job_id, "running", "Running prediction")
+                        optimized_df = run_prediction_only_optimized(
+                            opt_sites,
+                            k1k2_map,
+                            params
+                        )
+                        _df_summary("OPTIMIZED_RF_OUTPUT_DF", optimized_df)
 
-            self._update(job_id, "running", "Running prediction")
-            optimized_df = run_prediction_only_optimized(
-                opt_sites,
-                k1k2_map,
-                params
-            )
-            _df_summary("OPTIMIZED_RF_OUTPUT_DF", optimized_df)
+            if use_baseline_fallback:
+                self._update(job_id, "running", "No optimized changes found; using baseline prediction output")
+                print(f"[LTE_OPT][FALLBACK] mode=baseline reason={fallback_reason}")
+                optimized_df = self._build_baseline_fallback_df(baseline_df)
+                _df_summary("BASELINE_FALLBACK_DF", optimized_df)
 
             self._update(job_id, "running", "Saving CSV")
 
@@ -259,6 +285,18 @@ class LTEPredictionService_optimised:
             if scenario_row_id:
                 self._update_scenario_status(int(scenario_row_id), "failed", region=region, job_id=job_id)
             print(" ERROR:", traceback.format_exc())
+
+    def _build_baseline_fallback_df(self, baseline_df: pd.DataFrame) -> pd.DataFrame:
+        required_cols = ["lat", "lon", "pred_rsrp", "pred_rsrq", "pred_sinr", "Node_Cell_ID"]
+        missing_cols = [col for col in required_cols if col not in baseline_df.columns]
+        if missing_cols:
+            raise ValueError(f"Baseline fallback unavailable; missing columns: {missing_cols}")
+
+        out = baseline_df[required_cols].copy()
+        out["Node_Cell_ID"] = out["Node_Cell_ID"].astype(str).str.strip()
+        out = out[out["Node_Cell_ID"] != ""].copy()
+        out = out.drop_duplicates(subset=["Node_Cell_ID", "lat", "lon"], keep="last")
+        return out.reset_index(drop=True)
 
     def _save_csv(self, df, project_id, operator):
         output_dir = "outputs"

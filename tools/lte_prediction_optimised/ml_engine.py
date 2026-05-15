@@ -3,8 +3,10 @@ import time
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import create_engine
+import requests
+from sqlalchemy import create_engine, text
 from dotenv import load_dotenv
+from config import Config
 
 from .Sector_wise_prediction_code_copy import (
     calibrate_site,
@@ -21,7 +23,10 @@ from ..lte_prediction.geo_correction_pipeline import (
 )
 
 
-load_dotenv()
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_ML_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))
+_DOTENV_PATH = os.path.join(_ML_DIR, ".env")
+load_dotenv(dotenv_path=_DOTENV_PATH)
 
 engine = {
     "india": create_engine(
@@ -33,6 +38,71 @@ engine = {
         pool_size=10, max_overflow=20, pool_recycle=300, pool_pre_ping=True
     ) if os.getenv("DATABASE_URL_Taiwan") else None
 }
+
+_CONFIG_ENGINE = None
+try:
+    _CONFIG_ENGINE = create_engine(
+        Config.SQLALCHEMY_DATABASE_URI,
+        pool_size=10, max_overflow=20, pool_recycle=300, pool_pre_ping=True
+    )
+except Exception:
+    _CONFIG_ENGINE = None
+
+
+def _backend_is_reachable(timeout_sec: float = 1.5) -> bool:
+    base_url = (
+        os.getenv("SIGNAL_TRACKERS_API_URL")
+        or os.getenv("CSHARP_API_BASE_URL")
+        or os.getenv("ELECTRON_CSHARP_API_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not base_url:
+        return False
+
+    for path in ("/health", "/api/health"):
+        try:
+            resp = requests.get(f"{base_url}{path}", timeout=timeout_sec)
+            if 200 <= resp.status_code < 500:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _get_engine_or_raise(region: str = "india"):
+    normalized_region = str(region or "india").lower()
+    db_access_mode = str(os.getenv("DB_ACCESS_MODE", "database")).strip().lower()
+
+    if db_access_mode == "backend" and _backend_is_reachable():
+        try:
+            from extensions import db  # lazy import to avoid circular startup issues
+
+            if getattr(db, "engine", None) is not None:
+                return db.engine
+        except Exception:
+            pass
+
+    current_engine = engine.get(normalized_region) or engine.get("india")
+
+    if current_engine is None and _CONFIG_ENGINE is not None:
+        current_engine = _CONFIG_ENGINE
+
+    if current_engine is None:
+        try:
+            from extensions import db  # lazy import to avoid circular startup issues
+
+            if getattr(db, "engine", None) is not None:
+                current_engine = db.engine
+        except Exception:
+            current_engine = None
+
+    if current_engine is None:
+        raise RuntimeError(
+            f"Database engine is not configured for region '{normalized_region}'. "
+            "Set DATABASE_URL (and optionally DATABASE_URL_Taiwan). "
+            "If DB_ACCESS_MODE=backend, ensure C# backend is reachable."
+        )
+    return current_engine
 
 
 def _safe_nunique(df, col):
@@ -126,7 +196,7 @@ def _normalize_site_df(site_df, log_stage="SITE_INPUT"):
 
 
 def _fetch_latest_baseline_job_id(project_id, region="india"):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = f"""
     SELECT job_id
     FROM lte_prediction_baseline_results
@@ -141,7 +211,7 @@ def _fetch_latest_baseline_job_id(project_id, region="india"):
 
 
 def fetch_baseline(project_id, region="india"):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = f"""
     SELECT lat, lon, pred_rsrp, pred_rsrq, pred_sinr, cell_id, nodeb_id_cell_id, job_id
     FROM lte_prediction_baseline_results
@@ -170,7 +240,7 @@ def fetch_baseline(project_id, region="india"):
 
 
 def fetch_geo_features(project_id, region="india", affected_cells=None, baseline_job_id=None):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = """
     SELECT
         lat,
@@ -268,7 +338,7 @@ def _apply_saved_geo_correction(pts_df, site_df, project_id=None):
 
 
 def fetch_site_data(project_id, region="india", operator=None):
-    current_engine = engine.get(region.lower(), engine["india"])
+    current_engine = _get_engine_or_raise(region)
     query = f"""
     SELECT *
     FROM site_prediction
@@ -302,15 +372,19 @@ def fetch_site_data(project_id, region="india", operator=None):
 
 
 def fetch_optimized_sites(project_id, operator, region="india"):
-    current_engine = engine.get(region.lower(), engine["india"])
-    query = f"""
-    SELECT *
-    FROM site_prediction_optimized
-    WHERE tbl_project_id = {project_id}
-    AND cluster = '{operator}'
-    """
+    current_engine = _get_engine_or_raise(region)
+    query = text("""
+        SELECT *
+        FROM site_prediction_optimized
+        WHERE tbl_project_id = :project_id
+          AND LOWER(TRIM(cluster)) = :operator
+    """)
+    params = {
+        "project_id": int(project_id),
+        "operator": str(operator or "").strip().lower(),
+    }
 
-    opt_raw = pd.read_sql(query, current_engine)
+    opt_raw = pd.read_sql(query, current_engine, params=params)
     if opt_raw.empty:
         _print_fetch_summary(
             "OPTIMIZED_SITE_FETCH",

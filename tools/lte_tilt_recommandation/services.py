@@ -4,6 +4,7 @@ import pandas as pd
 import os
 import subprocess
 import datetime
+import sys
 from sqlalchemy import create_engine, text
 from openpyxl import load_workbook
 
@@ -509,7 +510,7 @@ class RFOptimizationService:
                 print(f"[TILT][CONSTRAINT_FILE] path=n/a project_id={project_id}")
             
             process = subprocess.run(
-                ["python", script_path, log_csv, ant_csv, r_thresh, q_thresh, s_thresh, geo_csv],
+                [sys.executable, script_path, log_csv, ant_csv, r_thresh, q_thresh, s_thresh, geo_csv],
                 capture_output=True, text=True
             )
             if process.stdout:

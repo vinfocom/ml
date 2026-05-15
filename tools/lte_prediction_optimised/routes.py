@@ -1,3 +1,5 @@
+import traceback
+
 from flask import Blueprint, request, jsonify, send_file
 from .services import LTEPredictionService_optimised
 
@@ -10,8 +12,9 @@ service = LTEPredictionService_optimised()
 # RUN OPTIMIZED PREDICTION
 # ==========================================================
 @lte_prediction_op.route("/optimized", methods=["POST"])
+@lte_prediction_op.route("/run", methods=["POST"])
 def run_optimized():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
 
     # Removed "region" from here so it doesn't crash if missing
     required_fields = ["project_id", "radius", "grid_resolution","operator"]
@@ -23,8 +26,15 @@ def run_optimized():
     # Explicitly set a default if the frontend forgot it
     data["region"] = str(data.get("region", "india")).lower()
 
-    result = service.submit(data)
-    return jsonify(result)
+    try:
+        result = service.submit(data)
+        return jsonify(result)
+    except ValueError as exc:
+        print("[LTE_OPT][RUN_REQUEST_ERROR]", traceback.format_exc())
+        return jsonify({"error": str(exc), "detail": str(exc)}), 400
+    except Exception as exc:
+        print("[LTE_OPT][RUN_REQUEST_ERROR]", traceback.format_exc())
+        return jsonify({"error": str(exc), "detail": str(exc)}), 500
 
 
 # ==========================================================

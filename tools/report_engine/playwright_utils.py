@@ -1,7 +1,54 @@
 # src/playwright_utils.py
 
-from playwright.sync_api import sync_playwright
 import os
+
+from playwright.sync_api import sync_playwright
+
+
+def _find_system_chromium_executable():
+    if os.name != "nt":
+        return None
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+
+    candidates = [
+        os.path.join(local_app_data, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(program_files, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(program_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(local_app_data, "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(program_files, "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(program_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+
+    return None
+
+
+def _launch_browser_with_fallback(playwright):
+    try:
+        return playwright.chromium.launch()
+    except Exception as launch_error:
+        error_text = str(launch_error)
+        if "Executable doesn't exist" not in error_text:
+            raise
+
+        system_browser = _find_system_chromium_executable()
+        if not system_browser:
+            raise RuntimeError(
+                "Playwright Chromium is not installed and no system Chrome/Edge was found. "
+                "Run 'playwright install chromium' in the backend Python environment."
+            ) from launch_error
+
+        print(
+            "Playwright bundled Chromium is missing. "
+            f"Falling back to system browser: {system_browser}"
+        )
+        return playwright.chromium.launch(executable_path=system_browser, headless=True)
 
 
 def html_to_png(
@@ -16,7 +63,7 @@ def html_to_png(
     html_url = "file:///" + html_path.replace("\\", "/")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = _launch_browser_with_fallback(p)
         context = browser.new_context(
             viewport={"width": width, "height": height},
             device_scale_factor=device_scale_factor,
