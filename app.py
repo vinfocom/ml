@@ -1,6 +1,8 @@
+import os
+os.environ.setdefault("MPLBACKEND", "Agg")
+
 from flask import Flask, jsonify
 from flask_cors import CORS
-import os
 import logging
 from werkzeug.exceptions import HTTPException
 

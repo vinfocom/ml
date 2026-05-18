@@ -172,6 +172,8 @@ class LTEPredictionService:
             _job_df_summary("BUILDING_DF", building_df)
 
             self._update(job_id, "running", "RF Prediction")
+            def _rf_progress(msg: str):
+                self._update(job_id, "running", msg)
             pred_df = run_rf_prediction_fast(
                 site_df,
                 drive_df,
@@ -182,7 +184,8 @@ class LTEPredictionService:
                     "radius": cfg["radius_m"],
                     "grid": cfg["grid_resolution"],
                     "workers": cfg["n_workers"],
-                    "max_interference_sites": cfg.get("max_interference_sites", 50)
+                    "max_interference_sites": cfg.get("max_interference_sites", 50),
+                    "progress_cb": _rf_progress,
                 }
             )
 

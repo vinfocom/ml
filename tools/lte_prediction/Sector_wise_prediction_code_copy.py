@@ -9,6 +9,7 @@ import time
 import json
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
+import threading
 
 import numpy as np
 import pandas as pd
@@ -604,8 +605,29 @@ def compute_predictions_parallel(test_pts, serving_site_rows, params, n_workers=
 
     all_rsrp, all_rsrq, all_sinr = [], [], []
 
+    # On Windows, LTE jobs are launched from a Flask worker thread.
+    # Spawning a multiprocessing Pool from a non-main thread can hang.
+    in_background_thread = threading.current_thread() is not threading.main_thread()
+    force_single_worker = os.name == "nt" and in_background_thread
+
     #  FAST MULTIPROCESSING
     if pool is None and use_shared_pool:
+        if force_single_worker:
+            print("[LTE][POOL] windows_background_thread_detected=True fallback=single_worker")
+            use_shared_pool = False
+            n_workers = 1
+        else:
+            pool = get_prediction_pool(
+                n_workers,
+                shared_context={
+                    "polygons": params.get("polygons"),
+                    "meta": params.get("meta"),
+                },
+            )
+
+    if force_single_worker and pool is None:
+        results = [process_chunk_3gpp_antenna(chunk) for chunk in chunks]
+    elif pool is None and use_shared_pool:
         pool = get_prediction_pool(
             n_workers,
             shared_context={
@@ -613,8 +635,8 @@ def compute_predictions_parallel(test_pts, serving_site_rows, params, n_workers=
                 "meta": params.get("meta"),
             },
         )
-
-    if pool is None:
+        results = pool.map(process_chunk_3gpp_antenna, chunks)
+    elif pool is None:
         with mp.Pool(n_workers) as local_pool:
             results = local_pool.map(process_chunk_3gpp_antenna, chunks)
     else:
@@ -706,6 +728,14 @@ def generate_accuracy_report(drive_df, site_df, params, pool=None):
 # ==========================================================
 
 def main(args):
+    progress_cb = getattr(args, "progress_cb", None)
+
+    def _emit_progress(message):
+        if callable(progress_cb):
+            try:
+                progress_cb(message)
+            except Exception:
+                pass
     os.makedirs(args.outdir, exist_ok=True)
 
     timestamp    = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -834,6 +864,9 @@ def main(args):
             f"[LTE][PREDICTION_PROGRESS] current={idx}/{total_prediction_cells} "
             f"cell={cid} completed={idx - 1} remaining={total_prediction_cells - idx}"
         )
+        _emit_progress(
+            f"RF Prediction: cell {idx}/{total_prediction_cells} ({cid})"
+        )
         site_rows = site_df[site_df["Node_Cell_ID"] == cid].copy()
         cell_freq = site_rows["frequency_mhz"].iloc[0]
         interference_site_rows = select_nearest_site_rows(
@@ -904,6 +937,9 @@ def main(args):
             f"[LTE][CELL_TIMING] cell={cid} "
             f"elapsed_sec={time.perf_counter() - cell_start:.2f} "
             f"grid_points={len(pts)} completed={idx}/{total_prediction_cells}"
+        )
+        _emit_progress(
+            f"RF Prediction: completed {idx}/{total_prediction_cells} cells"
         )
 
     # ── 7. COMBINE & CLIP TO AREA ───────────────────────────────

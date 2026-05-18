@@ -513,12 +513,23 @@ def fetch_polygon_data(project_id):
 
 
 def run_rf_prediction_fast(site_df, drive_df, building_df, params):
+    progress_cb = params.get("progress_cb")
+
+    def _emit_progress(message):
+        if callable(progress_cb):
+            try:
+                progress_cb(message)
+            except Exception:
+                pass
+
+    _emit_progress("RF Prediction: preparing inputs")
     temp_dir = "temp_rf"
     os.makedirs(temp_dir, exist_ok=True)
 
     site_path = f"{temp_dir}/site.csv"
     building_path = f"{temp_dir}/building.csv"
 
+    _emit_progress("RF Prediction: loading project polygons")
     current_engine = _get_engine_or_raise(params.get("region", "india"))
     polygons = _load_project_polygons(params["project_id"], current_engine)
     site_export_df = prepare_site_df_for_source_rf_export(site_df)
@@ -548,6 +559,7 @@ def run_rf_prediction_fast(site_df, drive_df, building_df, params):
         f"unique_pci={_safe_nunique(site_export_df, 'PCI') if 'PCI' in site_export_df.columns else _safe_nunique(site_export_df, 'pci')}"
     )
 
+    _emit_progress("RF Prediction: running sector-wise prediction")
     run_prediction_from_api({
         "site": site_path,
         "drive": None,
@@ -563,10 +575,13 @@ def run_rf_prediction_fast(site_df, drive_df, building_df, params):
         "outdir": temp_dir,
         "n_workers": params["workers"],
         "max_interference_sites": params.get("max_interference_sites", 50),
-        "calibrate": False
+        "calibrate": False,
+        "progress_cb": progress_cb,
     })
 
+    _emit_progress("RF Prediction: reading model output")
     pred_df = pd.read_csv(f"{temp_dir}/prediction_ALL_SITES.csv")
+    _emit_progress("RF Prediction: applying polygon filter")
     pred_df, polygon_stats = _apply_prediction_polygon_filter(
         pred_df, params["project_id"], current_engine
     )
@@ -594,6 +609,7 @@ def run_rf_prediction_fast(site_df, drive_df, building_df, params):
             "pred_sinr_range": _safe_minmax(pred_df, "pred_sinr"),
         }
     )
+    _emit_progress("RF Prediction: completed")
     return pred_df
 
 

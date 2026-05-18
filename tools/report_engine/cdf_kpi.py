@@ -10,6 +10,8 @@ https://api.stracer.vinfocom.co.in/api/MapView/kpi-distribution?sessionIds=2696,
 
 import os
 import requests
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from .kpi_config import KPI_CONFIG
